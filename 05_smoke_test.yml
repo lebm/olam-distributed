@@ -1,0 +1,224 @@
+---
+- name: Camada 5 - Smoke test pos-instalacao do laboratorio OLAM (OL9)
+  hosts: control:worker:db:pah
+  become: true
+
+  vars:
+    pg_module_stream: "16"
+    pg_service_name: "postgresql"
+    pg_primary_host: "pg-primary.lab.local"
+    pg_olam_db_name: "olam"
+    pg_pah_db_name: "automationhub"
+    receptor_mesh_port: 27199
+    olam_services:
+      - olam-web
+      - olam-dispatcher
+      - olam-callback-receiver
+    pah_services:
+      - pulpcore-api
+      - pulpcore-content
+      - pulpcore-worker@1
+      - pulpcore-worker@2
+      - nginx
+    olam_check_urls:
+      - "http://localhost/api/v2/ping/"
+      - "http://localhost/"
+    pah_check_urls:
+      - "http://localhost/api/galaxy/v3/"
+      - "http://localhost/"
+
+  tasks:
+    # -------------------------------------------------------------------------
+    # 1. Verificacao da replicacao fisica PostgreSQL (grupo db)
+    # -------------------------------------------------------------------------
+    - name: Validar replicacao streaming no PostgreSQL primary
+      when: "'db' in group_names and pg_role == 'primary'"
+      block:
+        - name: Verificar servico PostgreSQL ativo no primary
+          ansible.builtin.systemd:
+            name: "{{ pg_service_name }}"
+            state: started
+          check_mode: true
+
+        - name: Consultar pg_stat_replication e bancos OLAM/PAH no primary
+          become_user: postgres
+          ansible.builtin.shell: |
+            set -o pipefail
+            psql -t -A -c "SELECT count(*) FROM pg_stat_replication WHERE state = 'streaming';"
+          args:
+            executable: /bin/bash
+          register: pg_streaming_count
+          changed_when: false
+
+        - name: Exibir detalhes de pg_stat_replication no primary
+          become_user: postgres
+          ansible.builtin.command:
+            cmd: psql -x -c "SELECT application_name, client_addr, state, sync_state, sent_lsn, replay_lsn FROM pg_stat_replication;"
+          register: pg_replication_details
+          changed_when: false
+
+        - name: Exibir detalhes da replicacao no primary
+          ansible.builtin.debug:
+            var: pg_replication_details.stdout_lines
+
+        - name: Garantir ao menos uma sessao de replicacao em estado streaming
+          ansible.builtin.assert:
+            that:
+              - (pg_streaming_count.stdout | trim | int) >= 1
+            fail_msg: "Nenhuma replicacao em estado 'streaming' encontrada em pg_stat_replication no primary."
+            success_msg: "Replicacao streaming ativa no primary ({{ pg_streaming_count.stdout | trim }} standby conectado)."
+
+    - name: Validar estado de standby e WAL receiver no PostgreSQL standby
+      when: "'db' in group_names and pg_role == 'standby'"
+      block:
+        - name: Verificar se o cluster esta em modo recovery (standby)
+          become_user: postgres
+          ansible.builtin.shell: |
+            set -o pipefail
+            psql -t -A -c "SELECT pg_is_in_recovery();"
+          args:
+            executable: /bin/bash
+          register: pg_in_recovery
+          changed_when: false
+
+        - name: Consultar pg_stat_wal_receiver no standby
+          become_user: postgres
+          ansible.builtin.command:
+            cmd: psql -x -c "SELECT status, sender_host, sender_port, written_lsn, last_msg_receipt_time FROM pg_stat_wal_receiver;"
+          register: pg_wal_receiver
+          changed_when: false
+
+        - name: Exibir status do WAL receiver no standby
+          ansible.builtin.debug:
+            var: pg_wal_receiver.stdout_lines
+
+        - name: Garantir que standby esta em recovery e walreceiver esta streaming
+          ansible.builtin.assert:
+            that:
+              - (pg_in_recovery.stdout | trim) == 't'
+              - "'streaming' in (pg_wal_receiver.stdout | lower)"
+            fail_msg: "Standby nao esta em recovery ou walreceiver nao esta em 'streaming'."
+            success_msg: "Standby em modo recovery com walreceiver em estado streaming."
+
+    # -------------------------------------------------------------------------
+    # 2. Verificacao da rede mesh / Receptor (grupos control e worker)
+    # -------------------------------------------------------------------------
+    - name: Validar servico e socket do Receptor nos control nodes
+      when: "'control' in group_names"
+      block:
+        - name: Verificar servico receptor ativo nos control nodes
+          ansible.builtin.systemd:
+            name: receptor
+            state: started
+          check_mode: true
+
+        - name: Consultar status da malha Receptor via receptorctl
+          ansible.builtin.command:
+            cmd: receptorctl -s /var/run/receptor/receptor.sock status
+          register: receptor_status_out
+          changed_when: false
+
+        - name: Exibir status da malha Receptor
+          ansible.builtin.debug:
+            var: receptor_status_out.stdout_lines
+
+        - name: Validar presenca dos nos de controle e workers na malha
+          ansible.builtin.assert:
+            that:
+              - "'worker' not in groups or groups['worker'] | length == 0 or (receptor_status_out.stdout | regex_search('olam-wrk'))"
+            fail_msg: "Workers nao encontrados na malha Receptor."
+            success_msg: "Malha Receptor operacional com workers visiveis."
+
+    - name: Validar servico receptor e conectividade TCP com control nodes nos workers
+      when: "'worker' in group_names"
+      block:
+        - name: Verificar servico receptor ativo nos worker nodes
+          ansible.builtin.systemd:
+            name: receptor
+            state: started
+          check_mode: true
+
+        - name: Testar alcanca TCP para cada control node na porta da malha
+          ansible.builtin.wait_for:
+            host: "{{ item }}"
+            port: "{{ receptor_mesh_port }}"
+            timeout: 10
+          loop: "{{ groups['control'] | default([]) }}"
+
+    # -------------------------------------------------------------------------
+    # 3. Verificacao dos servicos e endpoints do OLAM (grupo control)
+    # -------------------------------------------------------------------------
+    - name: Validar servicos e endpoints HTTP/API do OLAM nos control nodes
+      when: "'control' in group_names"
+      block:
+        - name: Verificar unidades systemd do OLAM ativas
+          ansible.builtin.systemd:
+            name: "{{ item }}"
+            state: started
+          check_mode: true
+          loop: "{{ olam_services }}"
+
+        - name: Consultar endpoints locais do OLAM
+          ansible.builtin.uri:
+            url: "{{ item }}"
+            method: GET
+            status_code:
+              - 200
+              - 301
+              - 302
+            follow_redirects: none
+            validate_certs: false
+          register: olam_http_checks
+          loop: "{{ olam_check_urls }}"
+          failed_when: false
+
+        - name: Exibir resultados dos endpoints do OLAM
+          ansible.builtin.debug:
+            msg: "URL {{ item.item }} -> status {{ item.status | default('erro/sem resposta') }}"
+          loop: "{{ olam_http_checks.results }}"
+
+        - name: Garantir que ao menos um endpoint do OLAM respondeu com sucesso
+          ansible.builtin.assert:
+            that:
+              - olam_http_checks.results | selectattr('status', 'defined') | selectattr('status', 'in', [200, 301, 302]) | list | length > 0
+            fail_msg: "Nenhum endpoint do OLAM respondeu com HTTP 200/301/302."
+            success_msg: "Endpoints do OLAM respondendo corretamente."
+
+    # -------------------------------------------------------------------------
+    # 4. Verificacao dos servicos e endpoints do PAH (grupo pah)
+    # -------------------------------------------------------------------------
+    - name: Validar servicos e endpoints HTTP/API do PAH no host pah
+      when: "'pah' in group_names"
+      block:
+        - name: Verificar unidades systemd do PAH ativas
+          ansible.builtin.systemd:
+            name: "{{ item }}"
+            state: started
+          check_mode: true
+          loop: "{{ pah_services }}"
+
+        - name: Consultar endpoints locais do PAH
+          ansible.builtin.uri:
+            url: "{{ item }}"
+            method: GET
+            status_code:
+              - 200
+              - 301
+              - 302
+            follow_redirects: none
+            validate_certs: false
+          register: pah_http_checks
+          loop: "{{ pah_check_urls }}"
+          failed_when: false
+
+        - name: Exibir resultados dos endpoints do PAH
+          ansible.builtin.debug:
+            msg: "URL {{ item.item }} -> status {{ item.status | default('erro/sem resposta') }}"
+          loop: "{{ pah_http_checks.results }}"
+
+        - name: Garantir que ao menos um endpoint do PAH respondeu com sucesso
+          ansible.builtin.assert:
+            that:
+              - pah_http_checks.results | selectattr('status', 'defined') | selectattr('status', 'in', [200, 301, 302]) | list | length > 0
+            fail_msg: "Nenhum endpoint do PAH respondeu com HTTP 200/301/302."
+            success_msg: "Endpoints do PAH respondendo corretamente."

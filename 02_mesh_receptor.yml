@@ -1,0 +1,355 @@
+---
+- name: Camada 2 - Rede mesh (Receptor) com mTLS, firewalld, SELinux e auditoria
+  hosts: control:worker
+  become: true
+
+  vars:
+    receptor_mesh_port: 27199
+    receptor_control_peers: "{{ groups['control'] }}"
+    receptor_tls_dir: /etc/receptor/tls
+    receptor_pki_local_dir: /tmp/olam-lab-receptor-pki
+
+  pre_tasks:
+    - name: Configurar proxy no DNF e ambiente do sistema
+      when: configure_system_proxy | default(true) | bool
+      block:
+        - name: Configurar proxy no /etc/dnf/dnf.conf
+          ansible.builtin.lineinfile:
+            path: /etc/dnf/dnf.conf
+            regexp: '^proxy='
+            line: "proxy={{ http_proxy_url }}"
+
+        - name: Configurar variaveis de proxy em /etc/environment
+          ansible.builtin.copy:
+            dest: /etc/environment
+            mode: "0644"
+            content: |
+              http_proxy={{ http_proxy_url }}
+              https_proxy={{ https_proxy_url }}
+              HTTP_PROXY={{ http_proxy_url }}
+              HTTPS_PROXY={{ https_proxy_url }}
+              no_proxy={{ no_proxy_list }}
+              NO_PROXY={{ no_proxy_list }}
+
+    - name: Gerar CA interna e certificados por no para mTLS (no deployer/localhost)
+      become: false
+      delegate_to: localhost
+      run_once: true
+      block:
+        - name: Garantir diretorio local de PKI do Receptor
+          ansible.builtin.file:
+            path: "{{ receptor_pki_local_dir }}"
+            state: directory
+            mode: "0700"
+
+        - name: Gerar chave privada da CA do Receptor
+          ansible.builtin.command:
+            cmd: openssl genrsa -out "{{ receptor_pki_local_dir }}/ca.key" 4096
+            creates: "{{ receptor_pki_local_dir }}/ca.key"
+
+        - name: Gerar certificado raiz da CA do Receptor
+          ansible.builtin.command:
+            cmd: >
+              openssl req -x509 -new -nodes
+              -key "{{ receptor_pki_local_dir }}/ca.key"
+              -sha256 -days 3650
+              -subj "/CN=olam-lab-receptor-ca"
+              -out "{{ receptor_pki_local_dir }}/ca.crt"
+            creates: "{{ receptor_pki_local_dir }}/ca.crt"
+
+    - name: Emitir certificado e chave assinados pela CA para cada no da malha
+      become: false
+      delegate_to: localhost
+      block:
+        - name: Gerar chave privada do no
+          ansible.builtin.command:
+            cmd: openssl genrsa -out "{{ receptor_pki_local_dir }}/{{ inventory_hostname }}.key" 2048
+            creates: "{{ receptor_pki_local_dir }}/{{ inventory_hostname }}.key"
+
+        - name: Criar arquivo de extensao SAN para o no
+          ansible.builtin.copy:
+            dest: "{{ receptor_pki_local_dir }}/{{ inventory_hostname }}.ext"
+            mode: "0600"
+            content: |
+              subjectAltName = DNS:{{ inventory_hostname }},DNS:{{ receptor_node_id }}
+
+        - name: Gerar CSR do no
+          ansible.builtin.command:
+            cmd: >
+              openssl req -new
+              -key "{{ receptor_pki_local_dir }}/{{ inventory_hostname }}.key"
+              -subj "/CN={{ receptor_node_id }}"
+              -out "{{ receptor_pki_local_dir }}/{{ inventory_hostname }}.csr"
+            creates: "{{ receptor_pki_local_dir }}/{{ inventory_hostname }}.csr"
+
+        - name: Assinar certificado do no com a CA do Receptor
+          ansible.builtin.command:
+            cmd: >
+              openssl x509 -req
+              -in "{{ receptor_pki_local_dir }}/{{ inventory_hostname }}.csr"
+              -CA "{{ receptor_pki_local_dir }}/ca.crt"
+              -CAkey "{{ receptor_pki_local_dir }}/ca.key"
+              -CAcreateserial
+              -out "{{ receptor_pki_local_dir }}/{{ inventory_hostname }}.crt"
+              -days 825 -sha256
+              -extfile "{{ receptor_pki_local_dir }}/{{ inventory_hostname }}.ext"
+            creates: "{{ receptor_pki_local_dir }}/{{ inventory_hostname }}.crt"
+
+  tasks:
+    - name: Instalar receptor, openssl, firewalld e ferramentas SELinux dos repositorios OL9
+      ansible.builtin.dnf:
+        name:
+          - receptor
+          - openssl
+          - podman
+          - rsync
+          - git
+          - firewalld
+          - python3-firewall
+          - policycoreutils-python-utils
+          - python3-libselinux
+        state: present
+
+    - name: Garantir firewalld ativo e liberar porta da malha nos control nodes
+      block:
+        - name: Garantir servico firewalld em execucao
+          ansible.builtin.systemd:
+            name: firewalld
+            state: started
+            enabled: true
+
+        - name: Liberar porta da malha Receptor nos control nodes
+          when: "'control' in group_names"
+          ansible.posix.firewalld:
+            port: "{{ receptor_mesh_port }}/tcp"
+            permanent: true
+            immediate: true
+            state: enabled
+
+    - name: Garantir diretorios de configuracao e TLS do Receptor
+      ansible.builtin.file:
+        path: "{{ item }}"
+        state: directory
+        owner: receptor
+        group: receptor
+        mode: "0750"
+      loop:
+        - /etc/receptor
+        - "{{ receptor_tls_dir }}"
+
+    - name: Distribuir CA e certificado/chave do no para /etc/receptor/tls
+      block:
+        - name: Copiar certificado da CA
+          ansible.builtin.copy:
+            src: "{{ receptor_pki_local_dir }}/ca.crt"
+            dest: "{{ receptor_tls_dir }}/ca.crt"
+            owner: receptor
+            group: receptor
+            mode: "0644"
+          notify: Reiniciar receptor
+
+        - name: Copiar certificado do no
+          ansible.builtin.copy:
+            src: "{{ receptor_pki_local_dir }}/{{ inventory_hostname }}.crt"
+            dest: "{{ receptor_tls_dir }}/node.crt"
+            owner: receptor
+            group: receptor
+            mode: "0644"
+          notify: Reiniciar receptor
+
+        - name: Copiar chave privada do no
+          ansible.builtin.copy:
+            src: "{{ receptor_pki_local_dir }}/{{ inventory_hostname }}.key"
+            dest: "{{ receptor_tls_dir }}/node.key"
+            owner: receptor
+            group: receptor
+            mode: "0600"
+          notify: Reiniciar receptor
+
+    - name: Ajustar booleanos e contextos SELinux para Receptor no OL9
+      block:
+        - name: Ajustar booleano SELinux nis_enabled se disponivel
+          ansible.posix.seboolean:
+            name: nis_enabled
+            state: true
+            persistent: true
+          failed_when: false
+
+        - name: Registrar contextos SELinux para diretorios do Receptor
+          community.general.sefcontext:
+            target: "{{ item.path }}(/.*)?"
+            setype: "{{ item.setype }}"
+            state: present
+          loop:
+            - { path: "/etc/receptor", setype: "etc_t" }
+            - { path: "/var/run/receptor", setype: "var_run_t" }
+          register: receptor_sefcontext
+
+        - name: Aplicar restorecon nos diretorios do Receptor
+          ansible.builtin.command:
+            cmd: "restorecon -RF /etc/receptor /var/run/receptor"
+          when: receptor_sefcontext.changed
+          changed_when: true
+
+    - name: Gerar receptor.conf para control nodes com mTLS
+      when: "'control' in group_names"
+      ansible.builtin.copy:
+        dest: /etc/receptor/receptor.conf
+        owner: receptor
+        group: receptor
+        mode: "0640"
+        content: |
+          ---
+          - node:
+              id: {{ receptor_node_id }}
+          - log-level: info
+          - tls-server:
+              name: mesh_tls_server
+              cert: {{ receptor_tls_dir }}/node.crt
+              key: {{ receptor_tls_dir }}/node.key
+              clientcas: {{ receptor_tls_dir }}/ca.crt
+              requireclientcert: true
+          - tcp-listener:
+              port: {{ receptor_mesh_port }}
+              tls: mesh_tls_server
+          - control-service:
+              service: control
+              filename: /var/run/receptor/receptor.sock
+          - work-command:
+              worktype: ansible-runner
+              command: ansible-runner
+              params: worker
+              allowruntimeparams: true
+      notify: Reiniciar receptor
+
+    - name: Gerar receptor.conf para worker nodes com mTLS e peers nos control nodes
+      when: "'worker' in group_names"
+      ansible.builtin.copy:
+        dest: /etc/receptor/receptor.conf
+        owner: receptor
+        group: receptor
+        mode: "0640"
+        content: |
+          ---
+          - node:
+              id: {{ receptor_node_id }}
+          - log-level: info
+          - tls-client:
+              name: mesh_tls_client
+              cert: {{ receptor_tls_dir }}/node.crt
+              key: {{ receptor_tls_dir }}/node.key
+              rootcas: {{ receptor_tls_dir }}/ca.crt
+              insecureskipverify: false
+          {% for ctrl_host in receptor_control_peers %}
+          - tcp-peer:
+              address: {{ ctrl_host }}:{{ receptor_mesh_port }}
+              tls: mesh_tls_client
+              redial: true
+          {% endfor %}
+          - work-command:
+              worktype: ansible-runner
+              command: ansible-runner
+              params: worker
+              allowruntimeparams: true
+      notify: Reiniciar receptor
+
+    - name: Habilitar e iniciar servico receptor
+      ansible.builtin.systemd:
+        name: receptor
+        state: started
+        enabled: true
+
+    - name: Aplicar alteracoes pendentes do Receptor antes da verificacao
+      ansible.builtin.meta: flush_handlers
+
+    - name: Aguardar socket de controle do Receptor nos control nodes
+      when: "'control' in group_names"
+      ansible.builtin.wait_for:
+        path: /var/run/receptor/receptor.sock
+        state: present
+        timeout: 30
+
+    - name: Consultar status da malha Receptor via receptorctl
+      when: "'control' in group_names"
+      ansible.builtin.command:
+        cmd: receptorctl -s /var/run/receptor/receptor.sock status
+      register: receptor_mesh_status
+      changed_when: false
+      retries: 5
+      delay: 3
+      until: receptor_mesh_status.rc == 0
+
+    - name: Exibir status da malha Receptor
+      when: "'control' in group_names"
+      ansible.builtin.debug:
+        var: receptor_mesh_status.stdout_lines
+
+    - name: Validar presenca dos nos workers na malha a partir do control node
+      when: "'control' in group_names"
+      ansible.builtin.assert:
+        that:
+          - "'worker' not in groups or groups['worker'] | length == 0 or (receptor_mesh_status.stdout | regex_search('olam-wrk'))"
+        fail_msg: "Nenhum worker node foi detectado na saida de 'receptorctl status'."
+        success_msg: "Malha Receptor ativa e workers detectados."
+
+    - name: Auditoria SELinux - verificar getenforce e denials AVC recentes
+      block:
+        - name: Consultar modo atual do SELinux via getenforce
+          ansible.builtin.command:
+            cmd: getenforce
+          register: selinux_mode
+          changed_when: false
+
+        - name: Exibir modo atual do SELinux
+          ansible.builtin.debug:
+            msg: "SELinux em {{ inventory_hostname }}: {{ selinux_mode.stdout }}"
+
+        - name: Verificar se ausearch esta disponivel
+          ansible.builtin.command:
+            cmd: command -v ausearch
+          register: ausearch_bin
+          changed_when: false
+          failed_when: false
+
+        - name: Consultar denials AVC recentes via ausearch
+          ansible.builtin.command:
+            cmd: ausearch -m avc -ts recent
+          register: avc_ausearch
+          changed_when: false
+          failed_when: false
+          when: ausearch_bin.rc == 0
+
+        - name: Consultar denials AVC recentes em audit.log ou dmesg (fallback)
+          ansible.builtin.shell: |
+            set -o pipefail
+            if [ -r /var/log/audit/audit.log ]; then
+              grep -i "avc:" /var/log/audit/audit.log | tail -n 30 || true
+            else
+              dmesg -T 2>/dev/null | grep -i "avc:" | tail -n 30 || true
+            fi
+          args:
+            executable: /bin/bash
+          register: avc_fallback
+          changed_when: false
+          failed_when: false
+          when: ausearch_bin.rc != 0
+
+        - name: Consolidar saida de denials AVC recentes
+          ansible.builtin.set_fact:
+            recent_avc_output: >-
+              {{
+                (avc_ausearch.stdout | default('') | trim)
+                if (ausearch_bin.rc == 0 and 'no matches' not in (avc_ausearch.stdout | default('') | lower))
+                else (avc_fallback.stdout | default('') | trim)
+              }}
+
+        - name: Exibir alerta se houver denials AVC recentes
+          ansible.builtin.debug:
+            msg: "ATENCAO - Denials AVC recentes em {{ inventory_hostname }}:\n{{ recent_avc_output }}"
+          when: recent_avc_output | length > 0
+
+  handlers:
+    - name: Reiniciar receptor
+      ansible.builtin.systemd:
+        name: receptor
+        state: restarted

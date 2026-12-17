@@ -1,0 +1,275 @@
+---
+- name: Camada 1 - Instalacao e replicacao fisica PostgreSQL (repositorios OL9)
+  hosts: db
+  become: true
+
+  vars:
+    pg_module_stream: "16"
+    pg_data_dir: "/var/lib/pgsql/data"
+    pg_bin_dir: "/usr/bin"
+    pg_service_name: "postgresql"
+    pg_primary_host: "pg-primary.lab.local"
+    pg_replicator_user: "replicator"
+    pg_replicator_password: "ChangeMe_ReplPass_2026!"
+    pg_olam_db_name: "olam"
+    pg_olam_db_user: "olam"
+    pg_olam_db_password: "ChangeMe_OlamPass_2026!"
+    pg_pah_db_name: "automationhub"
+    pg_pah_db_user: "pah"
+    pg_pah_db_password: "ChangeMe_PahPass_2026!"
+    pg_allowed_cidr: "10.0.0.0/8"
+
+  pre_tasks:
+    - name: Configurar proxy no DNF e ambiente do sistema
+      when: configure_system_proxy | default(true) | bool
+      block:
+        - name: Configurar proxy no /etc/dnf/dnf.conf
+          ansible.builtin.lineinfile:
+            path: /etc/dnf/dnf.conf
+            regexp: '^proxy='
+            line: "proxy={{ http_proxy_url }}"
+
+        - name: Configurar variaveis de proxy em /etc/environment
+          ansible.builtin.copy:
+            dest: /etc/environment
+            mode: "0644"
+            content: |
+              http_proxy={{ http_proxy_url }}
+              https_proxy={{ https_proxy_url }}
+              HTTP_PROXY={{ http_proxy_url }}
+              HTTPS_PROXY={{ https_proxy_url }}
+              no_proxy={{ no_proxy_list }}
+              NO_PROXY={{ no_proxy_list }}
+
+  tasks:
+    - name: Habilitar stream postgresql no modulo DNF do OL9
+      ansible.builtin.command:
+        cmd: "dnf -qy module enable postgresql:{{ pg_module_stream }}"
+      register: pg_module_enable
+      changed_when: "'Enabling a module' in pg_module_enable.stdout or pg_module_enable.rc == 0"
+
+    - name: Instalar servidor PostgreSQL, psycopg2, firewalld e ferramentas SELinux dos repositorios OL9
+      ansible.builtin.dnf:
+        name:
+          - postgresql-server
+          - postgresql-contrib
+          - python3-psycopg2
+          - firewalld
+          - python3-firewall
+          - policycoreutils-python-utils
+          - python3-libselinux
+        state: present
+
+    - name: Garantir firewalld ativo e liberar porta 5432/tcp para o laboratorio
+      block:
+        - name: Garantir servico firewalld em execucao
+          ansible.builtin.systemd:
+            name: firewalld
+            state: started
+            enabled: true
+
+        - name: Liberar porta 5432/tcp para a rede do laboratorio no firewalld
+          ansible.posix.firewalld:
+            rich_rule: "rule family='ipv4' source address='{{ pg_allowed_cidr }}' port port='5432' protocol='tcp' accept"
+            permanent: true
+            immediate: true
+            state: enabled
+
+    - name: Configurar primary PostgreSQL
+      when: pg_role == 'primary'
+      block:
+        - name: Inicializar cluster PostgreSQL no primary se necessario
+          ansible.builtin.command:
+            cmd: "{{ pg_bin_dir }}/postgresql-setup --initdb"
+            creates: "{{ pg_data_dir }}/PG_VERSION"
+
+        - name: Ajustar postgresql.conf para replicacao streaming
+          ansible.builtin.blockinfile:
+            path: "{{ pg_data_dir }}/postgresql.conf"
+            marker: "# {mark} ANSIBLE LAB PG REPLICATION"
+            block: |
+              listen_addresses = '*'
+              wal_level = replica
+              max_wal_senders = 10
+              max_replication_slots = 10
+              hot_standby = on
+              synchronous_commit = on
+          notify: Reiniciar postgresql
+
+        - name: Configurar pg_hba.conf para rede do laboratorio e replicacao
+          ansible.builtin.blockinfile:
+            path: "{{ pg_data_dir }}/pg_hba.conf"
+            marker: "# {mark} ANSIBLE LAB HBA"
+            insertbefore: "^# TYPE"
+            block: |
+              host    replication     {{ pg_replicator_user }}    {{ pg_allowed_cidr }}        scram-sha-256
+              host    all             all                         {{ pg_allowed_cidr }}        scram-sha-256
+          notify: Reiniciar postgresql
+
+        - name: Iniciar e habilitar servico PostgreSQL no primary
+          ansible.builtin.systemd:
+            name: "{{ pg_service_name }}"
+            state: started
+            enabled: true
+
+        - name: Criar role de replicacao
+          become_user: postgres
+          community.postgresql.postgresql_user:
+            name: "{{ pg_replicator_user }}"
+            password: "{{ pg_replicator_password }}"
+            role_attr_flags: "REPLICATION,LOGIN"
+
+        - name: Criar roles e bancos para OLAM e PAH
+          become_user: postgres
+          block:
+            - name: Criar usuario OLAM
+              community.postgresql.postgresql_user:
+                name: "{{ pg_olam_db_user }}"
+                password: "{{ pg_olam_db_password }}"
+
+            - name: Criar banco OLAM
+              community.postgresql.postgresql_db:
+                name: "{{ pg_olam_db_name }}"
+                owner: "{{ pg_olam_db_user }}"
+
+            - name: Criar usuario PAH
+              community.postgresql.postgresql_user:
+                name: "{{ pg_pah_db_user }}"
+                password: "{{ pg_pah_db_password }}"
+
+            - name: Criar banco PAH
+              community.postgresql.postgresql_db:
+                name: "{{ pg_pah_db_name }}"
+                owner: "{{ pg_pah_db_user }}"
+
+    - name: Configurar standby PostgreSQL via replicacao fisica
+      when: pg_role == 'standby'
+      block:
+        - name: Parar servico PostgreSQL no standby antes do basebackup
+          ansible.builtin.systemd:
+            name: "{{ pg_service_name }}"
+            state: stopped
+          failed_when: false
+
+        - name: Verificar se standby ja esta configurado
+          ansible.builtin.stat:
+            path: "{{ pg_data_dir }}/standby.signal"
+          register: standby_signal
+
+        - name: Limpar PGDATA do standby antes do pg_basebackup
+          ansible.builtin.file:
+            path: "{{ pg_data_dir }}"
+            state: absent
+          when: not standby_signal.stat.exists
+
+        - name: Executar pg_basebackup a partir do primary
+          become_user: postgres
+          ansible.builtin.shell: |
+            set -o pipefail
+            PGPASSWORD="{{ pg_replicator_password }}" {{ pg_bin_dir }}/pg_basebackup \
+              -h {{ pg_primary_host }} \
+              -U {{ pg_replicator_user }} \
+              -D {{ pg_data_dir }} \
+              -Fp -Xs -R -P
+          args:
+            executable: /bin/bash
+            creates: "{{ pg_data_dir }}/standby.signal"
+
+        - name: Ajustar primary_conninfo no postgresql.auto.conf do standby
+          ansible.builtin.lineinfile:
+            path: "{{ pg_data_dir }}/postgresql.auto.conf"
+            regexp: '^primary_conninfo'
+            line: "primary_conninfo = 'host={{ pg_primary_host }} port=5432 user={{ pg_replicator_user }} password={{ pg_replicator_password }}'"
+
+        - name: Iniciar e habilitar servico PostgreSQL no standby
+          ansible.builtin.systemd:
+            name: "{{ pg_service_name }}"
+            state: started
+            enabled: true
+
+    - name: Ajustar booleanos e contextos SELinux para PostgreSQL no OL9
+      block:
+        - name: Habilitar booleano postgresql_can_network_connect se disponivel
+          ansible.posix.seboolean:
+            name: postgresql_can_network_connect
+            state: true
+            persistent: true
+          failed_when: false
+
+        - name: Registrar contexto SELinux postgresql_db_t em pg_data_dir
+          community.general.sefcontext:
+            target: "{{ pg_data_dir }}(/.*)?"
+            setype: postgresql_db_t
+            state: present
+          register: pg_sefcontext
+
+        - name: Aplicar restorecon em pg_data_dir quando contexto for alterado
+          ansible.builtin.command:
+            cmd: "restorecon -RF {{ pg_data_dir }}"
+          when: pg_sefcontext.changed
+          changed_when: true
+
+    - name: Garantir alteracoes pendentes aplicadas antes da auditoria
+      ansible.builtin.meta: flush_handlers
+
+    - name: Auditoria SELinux - verificar getenforce e denials AVC recentes
+      block:
+        - name: Consultar modo atual do SELinux via getenforce
+          ansible.builtin.command:
+            cmd: getenforce
+          register: selinux_mode
+          changed_when: false
+
+        - name: Exibir modo atual do SELinux
+          ansible.builtin.debug:
+            msg: "SELinux em {{ inventory_hostname }}: {{ selinux_mode.stdout }}"
+
+        - name: Verificar se ausearch esta disponivel
+          ansible.builtin.command:
+            cmd: command -v ausearch
+          register: ausearch_bin
+          changed_when: false
+          failed_when: false
+
+        - name: Consultar denials AVC recentes via ausearch
+          ansible.builtin.command:
+            cmd: ausearch -m avc -ts recent
+          register: avc_ausearch
+          changed_when: false
+          failed_when: false
+          when: ausearch_bin.rc == 0
+
+        - name: Consultar denials AVC recentes em audit.log ou dmesg (fallback)
+          ansible.builtin.shell: |
+            set -o pipefail
+            if [ -r /var/log/audit/audit.log ]; then
+              grep -i "avc:" /var/log/audit/audit.log | tail -n 30 || true
+            else
+              dmesg -T 2>/dev/null | grep -i "avc:" | tail -n 30 || true
+            fi
+          args:
+            executable: /bin/bash
+          register: avc_fallback
+          changed_when: false
+          failed_when: false
+          when: ausearch_bin.rc != 0
+
+        - name: Consolidar saida de denials AVC recentes
+          ansible.builtin.set_fact:
+            recent_avc_output: >-
+              {{
+                (avc_ausearch.stdout | default('') | trim)
+                if (ausearch_bin.rc == 0 and 'no matches' not in (avc_ausearch.stdout | default('') | lower))
+                else (avc_fallback.stdout | default('') | trim)
+              }}
+
+        - name: Exibir alerta se houver denials AVC recentes
+          ansible.builtin.debug:
+            msg: "ATENCAO - Denials AVC recentes em {{ inventory_hostname }}:\n{{ recent_avc_output }}"
+          when: recent_avc_output | length > 0
+
+  handlers:
+    - name: Reiniciar postgresql
+      ansible.builtin.systemd:
+        name: "{{ pg_service_name }}"
+        state: restarted
